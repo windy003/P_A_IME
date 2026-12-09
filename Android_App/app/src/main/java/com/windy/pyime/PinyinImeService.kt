@@ -448,9 +448,12 @@ class PinyinImeService : InputMethodService() {
         // 展开按钮固定在顶栏第一格(最右),不参与排序:保证任何时候都能打开展开面板
         items.add(toolbarButton(if (toolbarExpanded) "▲" else "☰") { toggleToolbarExpanded() })
         // 其余按钮按 toolOrder 顺序排列,顶栏除首格外还能放 TOOL_TOP_COUNT-1 个
-        for (id in toolOrder.take(TOOL_TOP_COUNT - 1)) items.add(
-            toolbarButton(toolIcon(id)) { if (toolbarExpanded) collapseToolbar(); runToolAction(id) }
-        )
+        for (id in toolOrder.take(TOOL_TOP_COUNT - 1)) {
+            val b = toolbarButton(toolIcon(id)) { if (toolbarExpanded) collapseToolbar(); runToolAction(id) }
+            // 光标键支持直接按住左右滑动移动光标,轻点仍打开光标面板
+            if (id == "cursor") attachCursorDrag(b)
+            items.add(b)
+        }
         while (items.size < TOOLBAR_COLS * TOOLBAR_ROWS) items.add(toolbarSpacerCell())
         // 行优先映射(从右往左):列表前 TOOLBAR_COLS 项 → 上行(右→左),其余 → 下行(右→左)
         val grid = Array(TOOLBAR_ROWS) { arrayOfNulls<View>(TOOLBAR_COLS) }
@@ -497,9 +500,13 @@ class PinyinImeService : InputMethodService() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        for (id in panelIds) row.addView(toolbarButton(toolIcon(id)) {
-            collapseToolbar(); runToolAction(id)
-        })
+        for (id in panelIds) {
+            val b = toolbarButton(toolIcon(id)) {
+                collapseToolbar(); runToolAction(id)
+            }
+            if (id == "cursor") attachCursorDrag(b)
+            row.addView(b)
+        }
         repeat((TOOL_TOP_COUNT - 1 - panelIds.size).coerceAtLeast(0)) {
             row.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f) })
         }
@@ -2018,6 +2025,7 @@ class PinyinImeService : InputMethodService() {
         val row2 = newRow()
         row2.addView(key("←", 1f) { moveCursor(KeyEvent.KEYCODE_DPAD_LEFT) })
         val sk = key("选择", 1f) { toggleSelecting() }
+        attachCursorDrag(sk)   // 按住「选择」键左右拖动也可移动/扩展光标
         selectKey = sk
         row2.addView(sk)
         row2.addView(key("→", 1f) { moveCursor(KeyEvent.KEYCODE_DPAD_RIGHT) })
@@ -2082,17 +2090,169 @@ class PinyinImeService : InputMethodService() {
     }
 
     /**
-     * 移动光标。选择模式下用标准 Shift + 方向键交给编辑框处理，保留其视觉换行、
-     * 字符和文本模型规则。
+     * 移动光标。非选择模式下直接发 DPAD 键事件移动光标(保留编辑器的视觉换行处理);
+     * 选择模式下按字符/按行算出新的移动端位置,再 setSelection(锚点, 新位置) 扩展选区,
+     * 不依赖编辑框是否处理 Shift+方向键(部分编辑框会忽略修饰键,只移动光标而不选中文字)。
      */
     private fun moveCursor(keyCode: Int) {
         val ic = currentInputConnection ?: return
-        // Let the editor handle visual line movement and Shift selection consistently,
-        // including soft-wrapped lines and editor-specific text behavior.
-        val meta = if (selecting) KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
-        val now = System.currentTimeMillis()
-        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta))
-        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta))
+        if (!selecting) {
+            val now = System.currentTimeMillis()
+            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+            return
+        }
+
+        val et = ic.getExtractedText(ExtractedTextRequest(), 0)
+        if (et == null) {
+            // 编辑框不支持提取文本:退回 Shift+方向键,交给编辑器自己扩展选区
+            val now = System.currentTimeMillis()
+            val meta = KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta))
+            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta))
+            return
+        }
+        val text = et.text ?: return
+        val base = et.startOffset.coerceAtLeast(0)
+        val len = text.length
+
+        // 当前选区:优先取编辑框的实时值,取不到时用 onUpdateSelection 缓存
+        val selStart = if (et.selectionStart in 0..(base + len)) et.selectionStart else curSelStart
+        val selEnd = if (et.selectionEnd in 0..(base + len)) et.selectionEnd else curSelEnd
+
+        // 确定固定端(锚点)和移动端:选区折叠时锚点就在光标处;
+        // 已有选区时锚点所在的那一端固定,另一端随方向键移动。
+        val anchor: Int
+        val moving: Int
+        when {
+            selStart == selEnd -> { anchor = selStart; moving = selStart }
+            selAnchor == selStart -> { anchor = selStart; moving = selEnd }
+            selAnchor == selEnd -> { anchor = selEnd; moving = selStart }
+            else -> { anchor = selStart; moving = selEnd }
+        }
+
+        val pos = (moving - base).coerceIn(0, len)
+        val targetRel = when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT -> (pos - 1).coerceAtLeast(0)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> (pos + 1).coerceAtMost(len)
+            KeyEvent.KEYCODE_DPAD_UP -> lineMoveTarget(text, pos, up = true)
+            KeyEvent.KEYCODE_DPAD_DOWN -> lineMoveTarget(text, pos, up = false)
+            else -> return
+        }
+        val target = targetRel + base
+        val a = minOf(anchor, target)
+        val b = maxOf(anchor, target)
+        selAnchor = anchor
+        ic.setSelection(a, b)
+        // 立即更新缓存:连续快速点击时 onUpdateSelection 可能还没回调
+        curSelStart = a
+        curSelEnd = b
+    }
+
+    /**
+     * 上下移动:按硬换行找到相邻行的同一列,返回相对偏移。
+     * InputConnection 拿不到排版信息,所以这里不处理软换行(自动折行)的情况。
+     */
+    private fun lineMoveTarget(text: CharSequence, pos: Int, up: Boolean): Int {
+        val lineStart = text.lastIndexOf('\n', pos - 1).let { if (it < 0) 0 else it + 1 }
+        val column = pos - lineStart
+        return if (up) {
+            if (lineStart == 0) 0
+            else {
+                val prevLineEnd = lineStart - 1          // 上一行末尾的换行符位置
+                val prevLineStart = text.lastIndexOf('\n', prevLineEnd - 1).let { if (it < 0) 0 else it + 1 }
+                (prevLineStart + column).coerceAtMost(prevLineEnd)
+            }
+        } else {
+            val lineEnd = text.indexOf('\n', pos).let { if (it < 0) text.length else it }
+            if (lineEnd >= text.length) text.length
+            else {
+                val nextLineStart = lineEnd + 1
+                val nextLineEnd = text.indexOf('\n', nextLineStart).let { if (it < 0) text.length else it }
+                (nextLineStart + column).coerceAtMost(nextLineEnd)
+            }
+        }
+    }
+
+    /**
+     * 给「选择」键(以及工具条上的光标键)附加「按住左右拖动移动光标」的手势:
+     * 水平拖动每约 10dp 折算成一个字符;选择模式下以锚点为固定端扩展选区。
+     * 没有拖动过(轻点)时仍执行按键原本的点击动作。
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachCursorDrag(view: View) {
+        val stepPx = dp(10).coerceAtLeast(1)
+        var startX = 0f
+        var startMoving = 0
+        var anchor = 0
+        var extend = false
+        var textLen = 0
+        var textBase = 0
+        var usable = false
+        var moved = false
+        view.setOnTouchListener { v, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = e.rawX
+                    moved = false
+                    usable = false
+                    val et = currentInputConnection?.getExtractedText(ExtractedTextRequest(), 0)
+                    if (et?.text != null) {
+                        usable = true
+                        textLen = et.text!!.length
+                        textBase = et.startOffset.coerceAtLeast(0)
+                        val selStart = if (et.selectionStart >= 0) et.selectionStart else curSelStart
+                        val selEnd = if (et.selectionEnd >= 0) et.selectionEnd else curSelEnd
+                        extend = selecting
+                        if (extend) {
+                            anchor = when {
+                                selStart == selEnd -> selStart
+                                selAnchor == selEnd -> selEnd
+                                else -> selStart
+                            }
+                            startMoving = if (anchor == selStart) selEnd else selStart
+                        } else {
+                            anchor = selStart
+                            startMoving = selEnd
+                        }
+                    }
+                    v.alpha = 0.6f   // 按下反馈
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (usable) {
+                        val ic = currentInputConnection
+                        // 以按下时的位置为基准换算目标位置,来回拖动不会累积误差
+                        val steps = ((e.rawX - startX) / stepPx).toInt()
+                        if (steps != 0) moved = true
+                        val target = (startMoving - textBase + steps).coerceIn(0, textLen) + textBase
+                        if (extend) {
+                            val a = minOf(anchor, target)
+                            val b = maxOf(anchor, target)
+                            selAnchor = anchor
+                            ic?.setSelection(a, b)
+                            curSelStart = a
+                            curSelEnd = b
+                        } else {
+                            ic?.setSelection(target, target)
+                            curSelStart = target
+                            curSelEnd = target
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    v.alpha = 1f
+                    if (!moved) v.performClick()   // 轻点:切换选择模式 / 打开光标面板
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.alpha = 1f
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     /**
