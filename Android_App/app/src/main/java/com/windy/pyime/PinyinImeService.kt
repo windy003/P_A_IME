@@ -2025,7 +2025,7 @@ class PinyinImeService : InputMethodService() {
         val row2 = newRow()
         row2.addView(key("←", 1f) { moveCursor(KeyEvent.KEYCODE_DPAD_LEFT) })
         val sk = key("选择", 1f) { toggleSelecting() }
-        attachCursorDrag(sk)   // 按住「选择」键左右拖动也可移动/扩展光标
+        attachCursorDrag(sk)   // 按住「选择」键左右拖动只移动光标(不扩展选区)
         selectKey = sk
         row2.addView(sk)
         row2.addView(key("→", 1f) { moveCursor(KeyEvent.KEYCODE_DPAD_RIGHT) })
@@ -2176,7 +2176,7 @@ class PinyinImeService : InputMethodService() {
 
     /**
      * 给「选择」键(以及工具条上的光标键)附加「按住左右拖动移动光标」的手势:
-     * 水平拖动每约 10dp 折算成一个字符;选择模式下以锚点为固定端扩展选区。
+     * 水平拖动每约 10dp 折算成一个字符,只移动光标,不会扩展选区(选择模式下拖动也会折叠选区)。
      * 没有拖动过(轻点)时仍执行按键原本的点击动作。
      */
     @SuppressLint("ClickableViewAccessibility")
@@ -2184,8 +2184,6 @@ class PinyinImeService : InputMethodService() {
         val stepPx = dp(10).coerceAtLeast(1)
         var startX = 0f
         var startMoving = 0
-        var anchor = 0
-        var extend = false
         var textLen = 0
         var textBase = 0
         var usable = false
@@ -2201,20 +2199,8 @@ class PinyinImeService : InputMethodService() {
                         usable = true
                         textLen = et.text!!.length
                         textBase = et.startOffset.coerceAtLeast(0)
-                        val selStart = if (et.selectionStart >= 0) et.selectionStart else curSelStart
-                        val selEnd = if (et.selectionEnd >= 0) et.selectionEnd else curSelEnd
-                        extend = selecting
-                        if (extend) {
-                            anchor = when {
-                                selStart == selEnd -> selStart
-                                selAnchor == selEnd -> selEnd
-                                else -> selStart
-                            }
-                            startMoving = if (anchor == selStart) selEnd else selStart
-                        } else {
-                            anchor = selStart
-                            startMoving = selEnd
-                        }
+                        // 有选区时从选区末端开始移动
+                        startMoving = if (et.selectionEnd >= 0) et.selectionEnd else curSelEnd
                     }
                     v.alpha = 0.6f   // 按下反馈
                     true
@@ -2226,18 +2212,10 @@ class PinyinImeService : InputMethodService() {
                         val steps = ((e.rawX - startX) / stepPx).toInt()
                         if (steps != 0) moved = true
                         val target = (startMoving - textBase + steps).coerceIn(0, textLen) + textBase
-                        if (extend) {
-                            val a = minOf(anchor, target)
-                            val b = maxOf(anchor, target)
-                            selAnchor = anchor
-                            ic?.setSelection(a, b)
-                            curSelStart = a
-                            curSelEnd = b
-                        } else {
-                            ic?.setSelection(target, target)
-                            curSelStart = target
-                            curSelEnd = target
-                        }
+                        ic?.setSelection(target, target)
+                        curSelStart = target
+                        curSelEnd = target
+                        selAnchor = target
                     }
                     true
                 }
