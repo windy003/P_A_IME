@@ -332,11 +332,10 @@ class SearchActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { setMargins(dp(8), dp(4), dp(8), dp(4)) }
         }
+        // 描述可能较长,不限行数、不截断:整段描述都显示出来
         card.addView(TextView(this).apply {
             text = if (description.isNullOrBlank()) source else "$source   $description"
             textSize = 11f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
             setTextColor(COL_GRAY)
         })
         card.addView(TextView(this).apply {
