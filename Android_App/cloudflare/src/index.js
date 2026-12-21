@@ -12,11 +12,14 @@
  *   /login                      body {username,password}          -> {token,username}
  *   /logout    头 X-Auth-Token                                    -> {ok:true} 只注销本设备的 token
  *   /pull      头 X-Auth-Token                                    -> {folders,phrases}  仅本账号
- *   /push      头 X-Auth-Token  body {folders,phrases}  写入/更新;
- *              另可带 body {del:{folders:[uuid],phrases:[uuid]}} 按 uuid 硬删除
+ *   /push      头 X-Auth-Token  body {folders,phrases}  按名字写入/更新;
+ *              另可带 body {del:{folders:[name],phrases:[{folder_name,description,content}]}} 按名字硬删除
  *              -> {ok:true,applied} 写入本账号
  *
- * 数据表均含 owner 列,主键 (owner, uuid),不同账号互不可见。
+ * 同步完全按「名字」,不使用 uuid:
+ *   - 文件夹表主键 (owner, name)
+ *   - 常用语表主键 (owner, folder_name, description, content)
+ * 数据表均含 owner 列,不同账号互不可见。旧版按 uuid 建的表会在首次请求时自动迁移成新结构。
  */
 
 export default {
@@ -42,6 +45,7 @@ export default {
 
 // ---------------------------------------------------------------- 表
 async function ensureTables(db) {
+  await migrateToNameKeys(db);
   await db.batch([
     db.prepare(
       "CREATE TABLE IF NOT EXISTS users (" +
@@ -55,24 +59,77 @@ async function ensureTables(db) {
     ),
     db.prepare(
       "CREATE TABLE IF NOT EXISTS phrase_folder (" +
-        "owner TEXT NOT NULL, uuid TEXT NOT NULL, name TEXT NOT NULL, " +
+        "owner TEXT NOT NULL, name TEXT NOT NULL, " +
         "sort_order INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, " +
-        "PRIMARY KEY(owner, uuid))"
+        "PRIMARY KEY(owner, name))"
     ),
     db.prepare(
       "CREATE TABLE IF NOT EXISTS phrase (" +
-        "owner TEXT NOT NULL, uuid TEXT NOT NULL, folder_uuid TEXT, " +
+        "owner TEXT NOT NULL, folder_name TEXT NOT NULL DEFAULT '', " +
         "description TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, " +
         "last_used_at INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0, " +
         "updated_at INTEGER NOT NULL, " +
-        "PRIMARY KEY(owner, uuid))"
+        "PRIMARY KEY(owner, folder_name, description, content))"
     ),
   ]);
-  // 老库补列:phrase 表新增 description(描述,仅展示用,不参与发送)。
-  // 已存在该列时 ALTER 会抛错,忽略即可。
-  try {
-    await db.prepare("ALTER TABLE phrase ADD COLUMN description TEXT NOT NULL DEFAULT ''").run();
-  } catch (_) {}
+}
+
+/**
+ * 旧版按 uuid 建表(phrase_folder 主键含 uuid,phrase 含 folder_uuid)。
+ * 首次请求时自动迁移为按名字的结构:
+ *   - phrase.folder_uuid 翻译成对应文件夹名(folder_name),找不到的归为空字符串(未分类);
+ *   - 同名文件夹、同身份常用语用 INSERT OR IGNORE 去重。
+ */
+async function migrateToNameKeys(db) {
+  const info = async (table) =>
+    ((await db.prepare(`PRAGMA table_info(${table})`).all()).results) || [];
+  const pfCols = await info("phrase_folder");
+  const pCols = await info("phrase");
+  if (!pfCols.length && !pCols.length) return; // 全新库,后面直接建新表
+  const oldFolder = pfCols.some((c) => c.name === "uuid");
+  const oldPhrase = pCols.some((c) => c.name === "folder_uuid");
+  if (!oldFolder && !oldPhrase) return;        // 已是新结构
+
+  const stmts = [];
+  if (oldPhrase) {
+    const hasDesc = pCols.some((c) => c.name === "description");
+    const descExpr = hasDesc ? "COALESCE(p.description, '')" : "''";
+    const join = oldFolder
+      ? "FROM phrase p LEFT JOIN phrase_folder f ON p.folder_uuid = f.uuid"
+      : "FROM phrase p";
+    const folderExpr = oldFolder ? "COALESCE(f.name, '')" : "''";
+    stmts.push(db.prepare(
+      "CREATE TABLE phrase_new (" +
+        "owner TEXT NOT NULL, folder_name TEXT NOT NULL DEFAULT '', " +
+        "description TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, " +
+        "last_used_at INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0, " +
+        "updated_at INTEGER NOT NULL, " +
+        "PRIMARY KEY(owner, folder_name, description, content))"
+    ));
+    stmts.push(db.prepare(
+      "INSERT OR IGNORE INTO phrase_new " +
+        "(owner, folder_name, description, content, last_used_at, sort_order, updated_at) " +
+        `SELECT p.owner, ${folderExpr}, ${descExpr}, p.content, ` +
+        "p.last_used_at, p.sort_order, p.updated_at " + join
+    ));
+    stmts.push(db.prepare("DROP TABLE phrase"));
+    stmts.push(db.prepare("ALTER TABLE phrase_new RENAME TO phrase"));
+  }
+  if (oldFolder) {
+    stmts.push(db.prepare(
+      "CREATE TABLE phrase_folder_new (" +
+        "owner TEXT NOT NULL, name TEXT NOT NULL, " +
+        "sort_order INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, " +
+        "PRIMARY KEY(owner, name))"
+    ));
+    stmts.push(db.prepare(
+      "INSERT OR IGNORE INTO phrase_folder_new (owner, name, sort_order, updated_at) " +
+        "SELECT owner, name, sort_order, updated_at FROM phrase_folder ORDER BY updated_at"
+    ));
+    stmts.push(db.prepare("DROP TABLE phrase_folder"));
+    stmts.push(db.prepare("ALTER TABLE phrase_folder_new RENAME TO phrase_folder"));
+  }
+  if (stmts.length) await db.batch(stmts);
 }
 
 // ---------------------------------------------------------------- 账号
@@ -149,10 +206,10 @@ async function withAuth(env, request, handler) {
 // ---------------------------------------------------------------- 同步
 async function handlePull(env, _request, owner) {
   const folders = (await env.DB.prepare(
-    "SELECT uuid, name, sort_order, updated_at FROM phrase_folder WHERE owner = ?1"
+    "SELECT name, sort_order, updated_at FROM phrase_folder WHERE owner = ?1"
   ).bind(owner).all()).results || [];
   const phrases = (await env.DB.prepare(
-    "SELECT uuid, folder_uuid, description, content, last_used_at, sort_order, updated_at " +
+    "SELECT folder_name, description, content, last_used_at, sort_order, updated_at " +
       "FROM phrase WHERE owner = ?1"
   ).bind(owner).all()).results || [];
   return json({ folders, phrases });
@@ -162,23 +219,33 @@ async function handlePush(env, request, owner) {
   const body = await request.json();
   const stmts = [];
   for (const r of body.folders || []) {
+    if (!r || !r.name) continue;
     stmts.push(env.DB.prepare(
-      "INSERT OR REPLACE INTO phrase_folder (owner, uuid, name, sort_order, updated_at) VALUES (?1,?2,?3,?4,?5)"
-    ).bind(owner, r.uuid, r.name, num(r.sort_order), num(r.updated_at)));
+      "INSERT OR REPLACE INTO phrase_folder (owner, name, sort_order, updated_at) VALUES (?1,?2,?3,?4)"
+    ).bind(owner, r.name, num(r.sort_order), num(r.updated_at)));
   }
   for (const r of body.phrases || []) {
+    if (!r || typeof r.content !== "string") continue;
     stmts.push(env.DB.prepare(
-      "INSERT OR REPLACE INTO phrase (owner, uuid, folder_uuid, description, content, last_used_at, sort_order, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)"
-    ).bind(owner, r.uuid, r.folder_uuid ?? null, r.description ?? "", r.content, num(r.last_used_at), num(r.sort_order), num(r.updated_at)));
+      "INSERT OR REPLACE INTO phrase (owner, folder_name, description, content, last_used_at, sort_order, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7)"
+    ).bind(owner, r.folder_name || "", r.description ?? "", r.content, num(r.last_used_at), num(r.sort_order), num(r.updated_at)));
   }
-  // 删除:body.del.{folders,phrases} 为各表要硬删除的 uuid 数组
+  // 删除:body.del.folders 为文件夹名数组;body.del.phrases 为 {folder_name,description,content} 数组
   const del = body.del || {};
-  for (const [table, key] of [["phrase_folder", "folders"], ["phrase", "phrases"]]) {
-    for (const uuid of del[key] || []) {
-      stmts.push(env.DB.prepare(
-        `DELETE FROM ${table} WHERE owner = ?1 AND uuid = ?2`
-      ).bind(owner, uuid));
-    }
+  for (const name of del.folders || []) {
+    stmts.push(env.DB.prepare(
+      "DELETE FROM phrase_folder WHERE owner = ?1 AND name = ?2"
+    ).bind(owner, name));
+    // 删除文件夹时连带删掉其下常用语(与本地 deleteFolder 一致)
+    stmts.push(env.DB.prepare(
+      "DELETE FROM phrase WHERE owner = ?1 AND folder_name = ?2"
+    ).bind(owner, name));
+  }
+  for (const p of del.phrases || []) {
+    if (!p || typeof p.content !== "string") continue;
+    stmts.push(env.DB.prepare(
+      "DELETE FROM phrase WHERE owner = ?1 AND folder_name = ?2 AND description = ?3 AND content = ?4"
+    ).bind(owner, p.folder_name || "", p.description ?? "", p.content));
   }
   if (stmts.length) await env.DB.batch(stmts);
   return json({ ok: true, applied: stmts.length });

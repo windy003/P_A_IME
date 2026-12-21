@@ -133,10 +133,6 @@ class SearchActivity : Activity() {
             results.addView(hint("没有找到与「$q」匹配的内容。"))
             return
         }
-        // 常用语带上所属文件夹名称,便于辨识
-        val folderNames: Map<String, String> =
-            if (phrases.isNotEmpty()) ds.folders().associate { it.uuid to it.name } else emptyMap()
-
         if (clips.isNotEmpty()) {
             results.addView(groupHeader("剪贴板历史 · ${clips.size}"))
             for (clip in clips) {
@@ -150,7 +146,7 @@ class SearchActivity : Activity() {
         if (phrases.isNotEmpty()) {
             results.addView(groupHeader("常用语 · ${phrases.size}"))
             for (p in phrases) {
-                val folder = p.folderUuid?.let { folderNames[it] }
+                val folder = p.folderName
                 val source = if (folder.isNullOrBlank()) "常用语" else "常用语 · $folder"
                 results.addView(resultRow(source, p.description, p.content,
                     onLongClick = { showPhraseActions(p) }) {
@@ -244,7 +240,7 @@ class SearchActivity : Activity() {
         startActivity(Intent(this, PhraseEditActivity::class.java).apply {
             putExtra(PhraseEditActivity.EXTRA_MODE, PhraseEditActivity.MODE_EDIT_PHRASE)
             putExtra(PhraseEditActivity.EXTRA_TITLE, "编辑常用语")
-            putExtra(PhraseEditActivity.EXTRA_FOLDER_UUID, p.folderUuid)
+            putExtra(PhraseEditActivity.EXTRA_FOLDER_NAME, p.folderName)
             putExtra(PhraseEditActivity.EXTRA_PHRASE_UUID, p.uuid)
             putExtra(PhraseEditActivity.EXTRA_MULTILINE, true)
             putExtra(PhraseEditActivity.EXTRA_INITIAL, p.content)

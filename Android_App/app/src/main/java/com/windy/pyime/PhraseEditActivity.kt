@@ -39,6 +39,7 @@ class PhraseEditActivity : Activity() {
         val mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_FOLDER
         val titleText = intent.getStringExtra(EXTRA_TITLE) ?: "输入"
         val folderUuid = intent.getStringExtra(EXTRA_FOLDER_UUID)
+        val folderName = intent.getStringExtra(EXTRA_FOLDER_NAME)
         val phraseUuid = intent.getStringExtra(EXTRA_PHRASE_UUID)
         val multiline = intent.getBooleanExtra(EXTRA_MULTILINE, false)
         val initial = intent.getStringExtra(EXTRA_INITIAL)
@@ -122,7 +123,7 @@ class PhraseEditActivity : Activity() {
                     MODE_FOLDER -> ds.addFolder(t)
                     MODE_RENAME_FOLDER -> if (folderUuid != null) ds.renameFolder(folderUuid, t)
                     MODE_EDIT_PHRASE -> if (phraseUuid != null) ds.updatePhrase(phraseUuid, desc, t)
-                    else -> ds.addPhrase(folderUuid, desc, t)
+                    else -> ds.addPhrase(folderName, desc, t)
                 }
                 Toast.makeText(this@PhraseEditActivity, "已保存", Toast.LENGTH_SHORT).show()
                 finish()
@@ -143,6 +144,7 @@ class PhraseEditActivity : Activity() {
         const val EXTRA_MODE = "mode"
         const val EXTRA_TITLE = "title"
         const val EXTRA_FOLDER_UUID = "folder_uuid"
+        const val EXTRA_FOLDER_NAME = "folder_name"
         const val EXTRA_PHRASE_UUID = "phrase_uuid"
         const val EXTRA_MULTILINE = "multiline"
         const val EXTRA_INITIAL = "initial"

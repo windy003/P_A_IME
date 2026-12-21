@@ -1102,7 +1102,7 @@ class PinyinImeService : InputMethodService() {
             actionRow.addView(textButton("删除该文件夹") { confirmDeleteFolder(folder) })
             content.addView(actionRow)
 
-            val items = ds.phrasesIn(folder.uuid)
+            val items = ds.phrasesIn(folder.name)
             if (items.isEmpty()) {
                 content.addView(emptyHint("「${folder.name}」还没有条目,点上方「+ 新建条目」添加。"))
                 return
@@ -1121,11 +1121,11 @@ class PinyinImeService : InputMethodService() {
     private fun promptNewFolder() =
         launchTextInput(PhraseEditActivity.MODE_FOLDER, "新建文件夹", null, multiline = false)
 
-    /** 在指定文件夹下新建常用语:跳到编辑页输入内容。 */
+    /** 在指定文件夹下新建常用语:跳到编辑页输入内容。常用语按文件夹名关联(同步不用 uuid)。 */
     private fun promptNewPhrase(folder: DataStore.Folder) =
         launchTextInput(
             PhraseEditActivity.MODE_PHRASE, "在「${folder.name}」中新建常用语",
-            folder.uuid, multiline = true
+            folder.uuid, multiline = true, folderName = folder.name
         )
 
     /** 重命名文件夹:跳到编辑页,预填当前名称。 */
@@ -1139,8 +1139,10 @@ class PinyinImeService : InputMethodService() {
     private fun promptEditPhrase(p: DataStore.Phrase) =
         launchTextInput(
             PhraseEditActivity.MODE_EDIT_PHRASE, "编辑常用语",
-            folderUuid = p.folderUuid, multiline = true,
-            initial = p.content, initialDesc = p.description, phraseUuid = p.uuid
+            folderUuid = p.folderName?.let { name -> dataStore?.folders()?.find { it.name == name }?.uuid },
+            multiline = true,
+            initial = p.content, initialDesc = p.description, phraseUuid = p.uuid,
+            folderName = p.folderName
         )
 
     /**
@@ -1150,7 +1152,7 @@ class PinyinImeService : InputMethodService() {
     private fun launchTextInput(
         mode: String, title: String, folderUuid: String?,
         multiline: Boolean, initial: String? = null, initialDesc: String? = null,
-        phraseUuid: String? = null
+        phraseUuid: String? = null, folderName: String? = null
     ) {
         pendingReopenPanel = true
         pendingReopenFolderUuid = folderUuid
@@ -1160,6 +1162,7 @@ class PinyinImeService : InputMethodService() {
             putExtra(PhraseEditActivity.EXTRA_MODE, mode)
             putExtra(PhraseEditActivity.EXTRA_TITLE, title)
             putExtra(PhraseEditActivity.EXTRA_FOLDER_UUID, folderUuid)
+            putExtra(PhraseEditActivity.EXTRA_FOLDER_NAME, folderName)
             putExtra(PhraseEditActivity.EXTRA_PHRASE_UUID, phraseUuid)
             putExtra(PhraseEditActivity.EXTRA_MULTILINE, multiline)
             putExtra(PhraseEditActivity.EXTRA_INITIAL, initial)

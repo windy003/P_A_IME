@@ -13,9 +13,10 @@ import java.net.URL
  *   POST /login                      body {username,password}  -> {token,username}
  *   POST /logout    头 X-Auth-Token                            注销本设备这条 token(其他设备不受影响)
  *   POST /pull      头 X-Auth-Token                            -> {clipboard,folders,phrases}
- *   POST /push      头 X-Auth-Token  body {folders,phrases} 写入/更新;
- *                                    body {del:{folders:[uuid],phrases:[uuid]}} 按 uuid 硬删除
+ *   POST /push      头 X-Auth-Token  body {folders,phrases} 按名字写入/更新;
+ *                                    body {del:{folders:[name],phrases:[{folder_name,description,content}]}} 按名字硬删除
  *
+ * 同步数据不含 uuid:文件夹用 name 标识,常用语用 folder_name+description+content 标识。
  * pull/push 需要先 login 拿到 token 并用本实例的 token 字段。
  * 所有方法均为阻塞网络调用,必须在后台线程使用。
  */
@@ -79,7 +80,7 @@ class SyncClient(baseUrl: String, private val token: String? = null) {
         }, authed = true)
     }
 
-    /** 删除云端的文件夹/常用语(按 uuid 硬删除);参数为各自的 uuid 字符串数组。 */
+    /** 删除云端的文件夹/常用语(按名字硬删除):folders 为文件夹名数组,phrases 为身份对象数组。 */
     fun pushDelete(folders: JSONArray, phrases: JSONArray) {
         post("/push", JSONObject().apply {
             put("del", JSONObject().apply {

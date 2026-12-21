@@ -35,7 +35,6 @@ class SyncActivity : Activity() {
     private val ui = android.os.Handler(android.os.Looper.getMainLooper())
 
     private val diffs = ArrayList<SyncEngine.Diff>()   // 当前比较出的差异(树状面板的数据源)
-    private val folderNames = HashMap<String, String>() // folder_uuid -> 文件夹名(两端合并)
     private val collapsed = HashSet<String>()           // 已折叠的树节点 key(不在集合里即展开)
     private val expandedEntries = HashSet<String>()     // 已展开显示全文的条目 key(不在集合里即截断)
     private var rootContainer: LinearLayout? = null
@@ -225,12 +224,9 @@ class SyncActivity : Activity() {
         Thread {
             try {
                 val remote = SyncClient(url, token).pull()
-                val engine = SyncEngine(ds)
-                val list = engine.computeDiffs(remote)
-                val names = engine.folderNames(remote)
+                val list = SyncEngine(ds).computeDiffs(remote)
                 ui.post {
                     diffs.clear(); diffs.addAll(list)
-                    folderNames.clear(); folderNames.putAll(names)
                     collapsed.clear()
                     renderCompare()
                 }
@@ -296,13 +292,14 @@ class SyncActivity : Activity() {
         val key = "end:$origin"
         box.addView(treeRow(0, key, "$label(${mine.size})", expandable = mine.isNotEmpty()))
         if (mine.isNotEmpty() && key !in collapsed) {
-            // 按文件夹归组:FOLDER 差异用自身 uuid,PHRASE 差异用 folder_uuid(null 归到「未分类」)
+            // 按文件夹名字归组:FOLDER 差异用自身名字,PHRASE 差异用 folder_name(空归到「未分类」)
             val folderDiffs = LinkedHashMap<String, SyncEngine.Diff>()
             val phraseGroups = LinkedHashMap<String?, MutableList<SyncEngine.Diff>>()
             for (d in mine) when (d.kind) {
-                SyncEngine.Kind.FOLDER -> folderDiffs[d.uuid] = d
+                SyncEngine.Kind.FOLDER -> folderDiffs[d.winner.optString("name")] = d
                 SyncEngine.Kind.PHRASE -> {
-                    val fk = if (d.winner.isNull("folder_uuid")) null else d.winner.optString("folder_uuid")
+                    val raw = folderNameOf(d.winner)
+                    val fk = raw.ifEmpty { null }
                     phraseGroups.getOrPut(fk) { ArrayList() }.add(d)
                 }
                 SyncEngine.Kind.CLIP -> {}
@@ -315,19 +312,20 @@ class SyncActivity : Activity() {
         return box
     }
 
+    /** 常用语行里的文件夹名(空/缺失统一成 "")。 */
+    private fun folderNameOf(o: org.json.JSONObject): String =
+        if (o.isNull("folder_name")) "" else o.optString("folder_name")
+
     // ---------------------------------------------------------------- 树:文件夹(第 1 级)
     private fun folderNode(
         origin: SyncEngine.Origin,
-        folderUuid: String?,
+        folderName: String?,
         folderDiff: SyncEngine.Diff?,
         phrases: List<SyncEngine.Diff>,
     ): View {
         val box = vbox()
-        val name = when {
-            folderUuid == null -> "未分类"
-            else -> folderNames[folderUuid] ?: "(未知文件夹)"
-        }
-        val key = "folder:$origin:$folderUuid"
+        val name = folderName ?: "未分类"
+        val key = "folder:$origin:${folderName ?: "\u0000"}"
         val tag = if (folderDiff != null) " · 新文件夹" else ""
         val expandable = phrases.isNotEmpty()
         // 长按文件夹:删掉该文件夹差异 + 其下所有条目差异
@@ -348,7 +346,7 @@ class SyncActivity : Activity() {
         val content = d.winner.optString("content").replace("\n", " ")
         val raw = if (desc.isBlank()) content else "$desc\n$content"
         val truncatable = raw.length > 40                 // 超过 40 字才会出现省略号
-        val key = "entry:${d.uuid}"
+        val key = "entry:${d.origin}:${d.key}"
         val expanded = key in expandedEntries
 
         val body = SpannableStringBuilder()
@@ -392,19 +390,21 @@ class SyncActivity : Activity() {
             .show()
     }
 
-    /** 真正删除:本地端直接删行;云端端发删除请求(按 uuid 硬删除)。完成后从树移除。
-     *  每条差异可能对应该端的多行重复数据(见 [SyncEngine.Diff.extraUuids]),需要一并删掉,
-     *  否则剩下的重复行会在下次比较时又冒出一条一模一样的差异。 */
+    /** 真正删除:本地端直接删行;云端端发删除请求(按名字硬删除)。完成后从树移除。
+     *  按身份删除会把该端同名/同内容的所有重复行一并删掉,避免下次比较又冒出来。 */
     private fun deleteFromEnd(origin: SyncEngine.Origin, items: List<SyncEngine.Diff>) {
         toast("删除中…")
         Thread {
             try {
                 if (origin == SyncEngine.Origin.LOCAL) {
                     for (d in items) {
-                        val uuids = listOf(d.uuid) + d.extraUuids
                         when (d.kind) {
-                            SyncEngine.Kind.FOLDER -> uuids.forEach { ds.deleteFolder(it) }
-                            SyncEngine.Kind.PHRASE -> uuids.forEach { ds.deletePhrase(it) }
+                            SyncEngine.Kind.FOLDER -> ds.deleteFolderByName(d.winner.optString("name"))
+                            SyncEngine.Kind.PHRASE -> ds.deletePhraseByIdentity(
+                                folderNameOf(d.winner).ifEmpty { null },
+                                d.winner.optString("description"),
+                                d.winner.optString("content"),
+                            )
                             SyncEngine.Kind.CLIP -> {}
                         }
                     }
@@ -413,10 +413,13 @@ class SyncActivity : Activity() {
                     val delFolders = org.json.JSONArray()
                     val delPhrases = org.json.JSONArray()
                     for (d in items) {
-                        val uuids = listOf(d.uuid) + d.extraUuids
                         when (d.kind) {
-                            SyncEngine.Kind.FOLDER -> uuids.forEach { delFolders.put(it) }
-                            SyncEngine.Kind.PHRASE -> uuids.forEach { delPhrases.put(it) }
+                            SyncEngine.Kind.FOLDER -> delFolders.put(d.winner.optString("name"))
+                            SyncEngine.Kind.PHRASE -> delPhrases.put(org.json.JSONObject().apply {
+                                put("folder_name", folderNameOf(d.winner))
+                                put("description", d.winner.optString("description"))
+                                put("content", d.winner.optString("content"))
+                            })
                             SyncEngine.Kind.CLIP -> {}
                         }
                     }
